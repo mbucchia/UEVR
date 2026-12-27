@@ -550,6 +550,27 @@ public:
         return m_native_stereo_fix_same_pass->value();
     }
 
+    bool is_quad_views_requested() const {
+        return m_quad_views->value();
+    }
+
+    bool is_quad_views_session() const {
+        return m_openxr != nullptr && m_openxr->loaded && m_openxr->quad_views && get_runtime() == m_openxr.get();
+    }
+
+    bool is_using_quad_views() const {
+        return is_quad_views_session() && !is_extreme_compatibility_mode_enabled() && !is_native_stereo_fix_enabled() && !is_using_2d_screen() &&
+               !is_splitscreen_compatibility_enabled() && !is_sceneview_compatibility_enabled() && !is_stereo_emulation_enabled();
+    }
+
+    uint32_t get_view_count() const {
+        return is_using_quad_views() && !is_using_afr() ? 4 : 2;
+    }
+
+    uint32_t get_max_view_count() const {
+        return is_quad_views_session() ? 4 : 2;
+    }
+
     bool is_ahud_compatibility_enabled() const {
         return m_compatibility_ahud->value();
     }
@@ -954,6 +975,7 @@ private:
     const ModToggle::Ptr m_ghosting_fix{ ModToggle::create(generate_name("GhostingFix"), false) };
     const ModToggle::Ptr m_native_stereo_fix{ ModToggle::create(generate_name("NativeStereoFix"), false) };
     const ModToggle::Ptr m_native_stereo_fix_same_pass{ ModToggle::create(generate_name("NativeStereoFixSamePass"), true) };
+    const ModToggle::Ptr m_quad_views{ ModToggle::create(generate_name("QuadViews"), false) };
 
     const ModSlider::Ptr m_custom_z_near{ ModSlider::create(generate_name("CustomZNear"), 0.001f, 100.0f, 0.01f, true) };
     const ModToggle::Ptr m_custom_z_near_enabled{ ModToggle::create(generate_name("EnableCustomZNear"), false, true) };
@@ -1072,6 +1094,7 @@ public:
             *m_ghosting_fix,
             *m_native_stereo_fix,
             *m_native_stereo_fix_same_pass,
+            *m_quad_views,
             *m_splitscreen_compatibility_mode,
             *m_splitscreen_view_index,
             *m_compatibility_skip_pip,

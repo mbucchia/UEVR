@@ -3177,7 +3177,7 @@ sdk::FSceneView* FFakeStereoRenderingHook::sceneview_constructor(sdk::FSceneView
         }
     }
 
-    if (init_options_scene_state != nullptr && !new_scene_state_inserted_this_frame && vr->is_ghosting_fix_enabled() && !known_scene_states.empty() && vr->is_using_afr() && true_index == 1) {
+    if (init_options_scene_state != nullptr && !new_scene_state_inserted_this_frame && vr->is_ghosting_fix_enabled() && !known_scene_states.empty() && vr->is_using_afr() && !vr->is_using_quad_views() && true_index == 1) {
         init_options->set_stereo_pass(EStereoscopicPass::eSSP_PRIMARY);
 
         // Set the scene state to the one that isn't the current one
@@ -3586,9 +3586,11 @@ void FFakeStereoRenderingHook::begin_render_viewfamily(ISceneViewExtension* exte
     // This check might seem kind of arbitrary, but sometimes (rarely) the offset
     // for the views can be wrong so if the count is some sane number
     // then we can assume that the offset is correct
-    if (vr->is_using_afr() && views_ptr != nullptr && views_ptr->count >= 2 && views_ptr->count <= 4) {
-        SPDLOG_INFO_ONCE("Setting view count to 1 (from {})", views_ptr->count);
-        views_ptr->count = 1;
+    const auto max_afr_views = vr->is_using_quad_views() ? 2 : 1;
+
+    if (vr->is_using_afr() && views_ptr != nullptr && views_ptr->count > max_afr_views && views_ptr->count <= 4) {
+        SPDLOG_INFO_ONCE("Setting view count to {} (from {})", max_afr_views, views_ptr->count);
+        views_ptr->count = max_afr_views;
     }
 
 
@@ -4683,6 +4685,28 @@ bool FFakeStereoRenderingHook::is_stereo_enabled(FFakeStereoRendering* stereo) {
     return result;
 }
 
+static int32_t get_view_slot(int32_t index, bool index_starts_from_one, uint32_t view_count) {
+    // Map the index the engine passes (view index, or stereo pass on older engines) to 0/1 for the eyes and 2/3 for the quad views focus
+    // views.
+    if (view_count <= 2 || index < 0) {
+        const auto slot = index_starts_from_one ? ((index + 1) % 2) : (index % 2);
+
+        // With AFR, the two views are the wide and focus views of the current eye.
+        if (index >= 0 && VR::get()->is_using_quad_views()) {
+            return (int32_t)(g_frame_count % 2) + slot * 2;
+        }
+
+        return slot;
+    }
+
+    if (index_starts_from_one) {
+        return index == 0 ? 1 : (index - 1) % (int32_t)view_count;
+    }
+
+    return index % (int32_t)view_count;
+}
+
+// TODO: Screen-space effects (vignette, cinematic fades) run per view, so they also darken the focus view edges; detect and skip them there.
 void FFakeStereoRenderingHook::adjust_view_rect(FFakeStereoRendering* stereo, int32_t index, int* x, int* y, uint32_t* w, uint32_t* h) {
 #ifdef FFAKE_STEREO_RENDERING_LOG_ALL_CALLS
     SPDLOG_INFO("adjust view rect called! {}", index);
@@ -4697,10 +4721,14 @@ void FFakeStereoRenderingHook::adjust_view_rect(FFakeStereoRendering* stereo, in
     }
 
     static bool index_starts_from_one = true;
+    static bool index_was_ever_view_count = false;
+    const auto view_count = VR::get()->get_view_count();
+    const auto quad_views = VR::get()->is_using_quad_views();
 
-    if (index == 2) {
+    if (index == (int32_t)view_count) {
         index_starts_from_one = true;
-    } else if (index == 0) {
+        index_was_ever_view_count = quad_views;
+    } else if (index == 0 && !index_was_ever_view_count) {
         index_starts_from_one = false;
     }
 
@@ -4735,7 +4763,24 @@ void FFakeStereoRenderingHook::adjust_view_rect(FFakeStereoRendering* stereo, in
 
     *w = *w / 2;
 
-    const auto true_index = index_starts_from_one ? ((index + 1) % 2) : (index % 2);
+    const auto true_index = get_view_slot(index, index_starts_from_one, view_count);
+
+    if (quad_views) {
+        const auto rect = VR::get()->get_openxr_runtime()->get_view_rect(true_index);
+
+        static std::array<uint32_t, 4> log_counts{};
+
+        if (auto& log_count = log_counts[true_index & 3]; log_count < 2) {
+            ++log_count;
+            SPDLOG_INFO("Quad views: adjust view rect index {} -> view {} ({}, {}, {}x{})", index, true_index, rect.offset.x, rect.offset.y, rect.extent.width, rect.extent.height);
+        }
+
+        *x += rect.offset.x;
+        *y += rect.offset.y;
+        *w = rect.extent.width;
+        *h = rect.extent.height;
+        return;
+    }
 
     if (!VR::get()->is_native_stereo_fix_enabled()) {
         *x += *w * true_index;
@@ -4777,7 +4822,9 @@ __forceinline void FFakeStereoRenderingHook::calculate_stereo_view_offset(
 
     vr->set_world_to_meters(world_to_meters);
 
-    if (view_index == 2) {
+    const auto view_count = vr->get_view_count();
+
+    if (view_index == (int32_t)view_count) {
         index_starts_from_one = true;
         index_was_ever_two = true;
     } else if (view_index == 0 && !index_was_ever_two) {
@@ -4786,7 +4833,9 @@ __forceinline void FFakeStereoRenderingHook::calculate_stereo_view_offset(
 
     const auto is_full_pass = view_index == 0 && !index_was_ever_two && !index_was_ever_negative && !g_hook->m_has_double_precision;
 
-    auto true_index = index_starts_from_one ? ((view_index + 1) % 2) : (view_index % 2);
+    const auto view_slot = get_view_slot(view_index, index_starts_from_one, view_count);
+    const auto is_focus_view = view_slot >= 2;
+    auto true_index = view_slot % 2;
     const auto has_double_precision = g_hook->m_has_double_precision;
     const auto rot_d = (Rotator<double>*)view_rotation;
 
@@ -4810,7 +4859,7 @@ __forceinline void FFakeStereoRenderingHook::calculate_stereo_view_offset(
         }
     }
 
-    if (true_index == 0 && !is_full_pass) {
+    if (true_index == 0 && !is_full_pass && !is_focus_view) {
         if (has_double_precision) {
             g_hook->m_last_pre_rotation_double = *rot_d;
         } else {
@@ -4971,7 +5020,7 @@ __forceinline void FFakeStereoRenderingHook::calculate_stereo_view_offset(
         // Roomscale movement
         // only do it on the right eye pass
         // if we did it on the left, there would be eye desyncs when the right eye is rendered
-        if (true_index == 1 && (vr->is_roomscale_enabled() || vr->is_aim_pawn_control_rotation_enabled())) {
+        if (true_index == 1 && !is_focus_view && (vr->is_roomscale_enabled() || vr->is_aim_pawn_control_rotation_enabled())) {
             const auto world = sdk::UEngine::get()->get_world();
 
             if (const auto controller = sdk::UGameplayStatics::get()->get_player_controller(world, 0); controller != nullptr) {
@@ -5023,7 +5072,9 @@ __forceinline void FFakeStereoRenderingHook::calculate_stereo_view_offset(
         }
 
         // Process snapturn    
-        vr->process_snapturn();
+        if (!is_focus_view) {
+            vr->process_snapturn();
+        }
     }
 
     if (!is_full_pass) {
@@ -5031,7 +5082,7 @@ __forceinline void FFakeStereoRenderingHook::calculate_stereo_view_offset(
             mod->on_post_calculate_stereo_view_offset(stereo, view_index, view_rotation, world_to_meters, view_location, g_hook->m_has_double_precision);
         }
 
-        if (true_index == 0) {
+        if (true_index == 0 && !is_focus_view) {
             if (has_double_precision) {
                 g_hook->m_last_rotation_double = *rot_d;
             } else {
@@ -5040,7 +5091,7 @@ __forceinline void FFakeStereoRenderingHook::calculate_stereo_view_offset(
         }
 
         // Modify Player Control Rotation
-        if (true_index == 1 && vr->is_aim_modify_player_control_rotation_enabled() && vr->is_any_aim_method_active()) {
+        if (true_index == 1 && !is_focus_view && vr->is_aim_modify_player_control_rotation_enabled() && vr->is_any_aim_method_active()) {
             if (g_hook->m_tracking_system_hook != nullptr) {
                 g_hook->m_tracking_system_hook->manual_update_control_rotation();
             }
@@ -5113,10 +5164,12 @@ __forceinline Matrix4x4f* FFakeStereoRenderingHook::calculate_stereo_projection_
         return out;
     }*/
 
-    if (view_index == 2) {
+    const auto view_count = vr->get_view_count();
+
+    if (view_index == (int32_t)view_count) {
         index_starts_from_one = true;
         index_was_ever_two = true;
-    } else if (view_index == 0) {
+    } else if (view_index == 0 && (!vr->is_using_quad_views() || !index_was_ever_two)) {
         index_starts_from_one = false;
     }
 
@@ -5163,9 +5216,9 @@ __forceinline Matrix4x4f* FFakeStereoRenderingHook::calculate_stereo_projection_
     // SPDLOG_INFO("NearZ: {}", old_znear);
 
     if (out != nullptr) {
-        auto true_index = index_starts_from_one ? ((view_index + 1) % 2) : (view_index % 2);
+        auto true_index = get_view_slot(view_index, index_starts_from_one, view_count);
     
-        if (vr->is_using_afr()) {
+        if (vr->is_using_afr() && !vr->is_using_quad_views()) {
             true_index = g_frame_count % 2;
         }
 
@@ -5345,8 +5398,9 @@ uint32_t FFakeStereoRenderingHook::get_desired_number_of_views_hook(FFakeStereoR
 
     auto& vr = VR::get();
 
+    // Allocates the local player view states, so it must cover every view we may render.
     if (g_hook->m_sceneview_data.inside_post_init_properties) {
-        return 2;
+        return vr->get_max_view_count();
     }
 
     if (!is_stereo_enabled || (vr->is_using_afr() && !vr->is_splitscreen_compatibility_enabled())) {
@@ -5358,6 +5412,11 @@ uint32_t FFakeStereoRenderingHook::get_desired_number_of_views_hook(FFakeStereoR
         {
             // Only works correctly if view extensions are installed, so we can reset the view count to 1 without crashing
             return 2;
+        }
+
+        // The focus view needs its own view state.
+        if (is_stereo_enabled && vr->is_using_quad_views() && (g_hook->m_fixed_localplayer_view_count || vr->should_skip_post_init_properties())) {
+            return vr->get_view_count();
         }
 
         return 1;
@@ -5374,7 +5433,7 @@ uint32_t FFakeStereoRenderingHook::get_desired_number_of_views_hook(FFakeStereoR
         }
     }
 
-    return 2;
+    return vr->get_view_count();
 }
 
 // Only really necessary for 5.0.3 because for some reason negative view index gets passed into it
@@ -5391,6 +5450,11 @@ EStereoscopicPass FFakeStereoRenderingHook::get_view_pass_for_index_hook(FFakeSt
     // So we need to imitate it here to prevent a crash
     if (!stereo_requested || view_index < 0) {
         return EStereoscopicPass::eSSP_FULL;
+    }
+
+    // Secondary focus views share the primary view's auto-exposure.
+    if (VR::get()->is_using_quad_views()) {
+        return view_index == 0 ? EStereoscopicPass::eSSP_PRIMARY : EStereoscopicPass::eSSP_SECONDARY;
     }
 
     return view_index % 2 == 0 ? EStereoscopicPass::eSSP_PRIMARY : EStereoscopicPass::eSSP_SECONDARY;

@@ -297,11 +297,16 @@ std::optional<std::string> VR::initialize_openxr() {
                     spdlog::info("[VR] Found OpenXR extension: {}", extension_property.extensionName);
                 }
 
-                const std::unordered_set<std::string> wanted_extensions {
+                std::unordered_set<std::string> wanted_extensions {
                     XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME,
                     XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME
                     // To be seen if we need more!
                 };
+
+                if (is_quad_views_requested()) {
+                    wanted_extensions.insert(XR_VARJO_QUAD_VIEWS_EXTENSION_NAME);
+                    wanted_extensions.insert(XR_VARJO_FOVEATED_RENDERING_EXTENSION_NAME);
+                }
 
                 for (const auto& extension_property : extension_properties) {
                     if (wanted_extensions.contains(extension_property.extensionName)) {
@@ -446,7 +451,13 @@ std::optional<std::string> VR::initialize_openxr() {
     // Step 5: Get the system properties
     spdlog::info("[VR] Getting OpenXR system properties");
 
+    XrSystemFoveatedRenderingPropertiesVARJO foveated_properties{XR_TYPE_SYSTEM_FOVEATED_RENDERING_PROPERTIES_VARJO};
     XrSystemProperties system_properties{XR_TYPE_SYSTEM_PROPERTIES};
+
+    if (m_openxr->enabled_extensions.contains(XR_VARJO_FOVEATED_RENDERING_EXTENSION_NAME)) {
+        system_properties.next = &foveated_properties;
+    }
+
     result = xrGetSystemProperties(m_openxr->instance, m_openxr->system, &system_properties);
 
     if (result != XR_SUCCESS) {
@@ -457,6 +468,27 @@ std::optional<std::string> VR::initialize_openxr() {
     }
 
     m_openxr->on_system_properties_acquired(system_properties);
+
+    // Step 5.5: Pick the view configuration
+    if (m_openxr->enabled_extensions.contains(XR_VARJO_QUAD_VIEWS_EXTENSION_NAME)) {
+        uint32_t view_config_count{};
+        std::vector<XrViewConfigurationType> view_config_types{};
+
+        result = xrEnumerateViewConfigurations(m_openxr->instance, m_openxr->system, 0, &view_config_count, nullptr);
+
+        if (result == XR_SUCCESS) {
+            view_config_types.resize(view_config_count);
+            result = xrEnumerateViewConfigurations(m_openxr->instance, m_openxr->system, view_config_count, &view_config_count, view_config_types.data());
+        }
+
+        if (result == XR_SUCCESS && std::find(view_config_types.begin(), view_config_types.end(), XR_VIEW_CONFIGURATION_TYPE_PRIMARY_QUAD_VARJO) != view_config_types.end()) {
+            m_openxr->view_config = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_QUAD_VARJO;
+            m_openxr->quad_views = true;
+            m_openxr->foveated_rendering = foveated_properties.supportsFoveatedRendering == XR_TRUE;
+        }
+
+        spdlog::info("[VR] Quad views: {}, foveated rendering: {}", m_openxr->quad_views, m_openxr->foveated_rendering);
+    }
 
     // Step 6: Get the view configuration properties
     m_openxr->update_render_target_size();
@@ -2435,6 +2467,15 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
         }
 
         ImGui::SetNextItemOpen(true, ImGuiCond_::ImGuiCond_Once);
+        if (ImGui::TreeNode("Quad Views (Foveated Rendering)")) {
+            m_quad_views->draw("Enabled");
+            ImGui::TextWrapped("Requires an OpenXR runtime or API layer with XR_VARJO_quad_views (such as Quad-Views-Foveated). Not compatible with Native Stereo Fix. Restart the game after changing.");
+            ImGui::Text("Session: %s, rendering: %s, foveated: %s", is_quad_views_session() ? "quad views" : "stereo",
+                        is_using_quad_views() ? "4 views" : "2 views", m_openxr->foveated_rendering ? "yes" : "no");
+            ImGui::TreePop();
+        }
+
+        ImGui::SetNextItemOpen(true, ImGuiCond_::ImGuiCond_Once);
         if (ImGui::TreeNode("Near Clip Plane")) {
             m_custom_z_near_enabled->draw("Enable");
 
@@ -3068,6 +3109,10 @@ Matrix4x4f VR::get_projection_matrix(VRRuntime::Eye eye, bool flip) {
     }
 
     std::shared_lock _{get_runtime()->eyes_mtx};
+
+    if ((uint32_t)eye >= 2 && (uint32_t)eye < get_runtime()->projections.size()) {
+        return get_runtime()->projections[(uint32_t)eye];
+    }
 
     if ((eye == VRRuntime::Eye::LEFT && !flip) || (eye == VRRuntime::Eye::RIGHT && flip)) {
         return get_runtime()->projections[(uint32_t)VRRuntime::Eye::LEFT];

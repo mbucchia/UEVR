@@ -260,7 +260,11 @@ VRRuntime::Error OpenXR::update_poses(bool from_view_extensions, uint32_t frame_
 
     const auto display_time = pipeline_state.frame_state.predictedDisplayTime + (XrDuration)(pipeline_state.frame_state.predictedDisplayPeriod * this->prediction_scale);
 
+    XrViewLocateFoveatedRenderingVARJO foveated_locate{XR_TYPE_VIEW_LOCATE_FOVEATED_RENDERING_VARJO};
+    foveated_locate.foveatedRenderingActive = XR_TRUE;
+
     XrViewLocateInfo view_locate_info{XR_TYPE_VIEW_LOCATE_INFO};
+    view_locate_info.next = this->foveated_rendering ? &foveated_locate : nullptr;
     view_locate_info.viewConfigurationType = this->view_config;
     view_locate_info.displayTime = display_time;
     view_locate_info.space = this->view_space;
@@ -273,6 +277,7 @@ VRRuntime::Error OpenXR::update_poses(bool from_view_extensions, uint32_t frame_
     }
 
     view_locate_info = {XR_TYPE_VIEW_LOCATE_INFO};
+    view_locate_info.next = this->foveated_rendering ? &foveated_locate : nullptr;
     view_locate_info.viewConfigurationType = this->view_config;
     view_locate_info.displayTime = display_time;
     view_locate_info.space = this->stage_space;
@@ -367,6 +372,16 @@ VRRuntime::Error OpenXR::update_render_target_size() {
     }
 
     this->view_configs.resize(view_count, {XR_TYPE_VIEW_CONFIGURATION_VIEW});
+
+    std::vector<XrFoveatedViewConfigurationViewVARJO> foveated_views(view_count, {XR_TYPE_FOVEATED_VIEW_CONFIGURATION_VIEW_VARJO});
+
+    if (this->foveated_rendering) {
+        for (uint32_t i = 0; i < view_count; ++i) {
+            foveated_views[i].foveatedRenderingActive = XR_TRUE;
+            this->view_configs[i].next = &foveated_views[i];
+        }
+    }
+
     result = xrEnumerateViewConfigurationViews(this->instance, this->system, this->view_config, view_count, &view_count, this->view_configs.data());
     if (result != XR_SUCCESS) {
         this->error = "Could not get view configuration properties: " + this->get_result_string(result);
@@ -375,21 +390,90 @@ VRRuntime::Error OpenXR::update_render_target_size() {
         return (VRRuntime::Error)result;
     }
 
+    for (auto& view_config : this->view_configs) {
+        view_config.next = nullptr;
+    }
+
+    this->stereo_view_configs = this->view_configs;
+
+    if (this->view_config != XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO) {
+        uint32_t stereo_view_count{};
+        result = xrEnumerateViewConfigurationViews(this->instance, this->system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 0, &stereo_view_count, nullptr);
+
+        if (result == XR_SUCCESS) {
+            this->stereo_view_configs.resize(stereo_view_count, {XR_TYPE_VIEW_CONFIGURATION_VIEW});
+            result = xrEnumerateViewConfigurationViews(this->instance, this->system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, stereo_view_count, &stereo_view_count, this->stereo_view_configs.data());
+        }
+
+        if (result != XR_SUCCESS || this->stereo_view_configs.empty()) {
+            spdlog::error("[VR] Could not get stereo view configuration properties: {}", this->get_result_string(result));
+            this->stereo_view_configs = this->view_configs;
+        }
+    }
+
+    for (uint32_t i = 0; i < view_count; ++i) {
+        spdlog::info("[VR] View {} recommended size: {}x{}", i, this->view_configs[i].recommendedImageRectWidth, this->view_configs[i].recommendedImageRectHeight);
+    }
+
     return VRRuntime::Error::SUCCESS;
 }
 
+bool OpenXR::is_rendering_quad_views() const {
+    return this->quad_views && this->view_configs.size() >= 4 && VR::get()->is_using_quad_views();
+}
+
+XrExtent2Di OpenXR::get_view_extent(uint32_t view) const {
+    if (view >= this->view_configs.size()) {
+        return {};
+    }
+
+    const auto is_focus = view >= 2;
+    const auto width_adjustment = is_focus ? 1.0f : eye_width_adjustment;
+    const auto height_adjustment = is_focus ? 1.0f : eye_height_adjustment;
+
+    return {
+        (int32_t)((float)this->view_configs[view].recommendedImageRectWidth * this->resolution_scale->value() * width_adjustment),
+        (int32_t)((float)this->view_configs[view].recommendedImageRectHeight * this->resolution_scale->value() * height_adjustment)
+    };
+}
+
+XrRect2Di OpenXR::get_view_rect(uint32_t view) const {
+    const auto eye = view % 2;
+    const auto half_width = (int32_t)get_width();
+    const auto eye_x = VR::get()->is_using_afr() ? 0 : half_width * (int32_t)eye;
+
+    if (!is_rendering_quad_views()) {
+        return {{eye_x, 0}, {half_width, (int32_t)get_height()}};
+    }
+
+    const auto extent = get_view_extent(view);
+    const auto x = eye_x + (view >= 2 ? get_view_extent(eye).width : 0);
+
+    return {{x, 0}, extent};
+}
+
 uint32_t OpenXR::get_width() const {
-    if (this->view_configs.empty()) {
+    if (this->view_configs.empty() || this->stereo_view_configs.empty()) {
         return 0;
     }
-    return (uint32_t)((float)this->view_configs[0].recommendedImageRectWidth * this->resolution_scale->value() * eye_width_adjustment);
+
+    if (is_rendering_quad_views()) {
+        return (uint32_t)std::max(get_view_extent(0).width + get_view_extent(2).width, get_view_extent(1).width + get_view_extent(3).width);
+    }
+
+    return (uint32_t)((float)this->stereo_view_configs[0].recommendedImageRectWidth * this->resolution_scale->value() * eye_width_adjustment);
 }
 
 uint32_t OpenXR::get_height() const {
-    if (this->view_configs.empty()) {
+    if (this->view_configs.empty() || this->stereo_view_configs.empty()) {
         return 0;
     }
-    return (uint32_t)((float)this->view_configs[0].recommendedImageRectHeight * this->resolution_scale->value() * eye_height_adjustment);
+
+    if (is_rendering_quad_views()) {
+        return (uint32_t)std::max({get_view_extent(0).height, get_view_extent(1).height, get_view_extent(2).height, get_view_extent(3).height});
+    }
+
+    return (uint32_t)((float)this->stereo_view_configs[0].recommendedImageRectHeight * this->resolution_scale->value() * eye_height_adjustment);
 }
 
 VRRuntime::Error OpenXR::consume_events(std::function<void(void*)> callback) {
@@ -463,13 +547,35 @@ VRRuntime::Error OpenXR::consume_events(std::function<void(void*)> callback) {
 }
 
 VRRuntime::Error OpenXR::update_matrices(float nearz, float farz) {
-    // exit immediately if we've updated the eye matrices since the last frame sync, so we only do this
-    // operation once per sync
-    if (!this->should_update_eye_matrices) {
+    if (!this->session_ready || this->views.empty()) {
         return VRRuntime::Error::SUCCESS;
     }
 
-    if (!this->session_ready || this->views.empty()) {
+    // The focus views follow the gaze, so their projections must match the latest poses even without a new frame sync.
+    if (this->is_rendering_quad_views() && this->stage_views.size() >= 4) {
+        std::unique_lock __{this->eyes_mtx};
+
+        for (auto i = 2; i < 4; ++i) {
+            const auto& fov = this->stage_views[i].fov;
+            const auto left = tan(fov.angleLeft);
+            const auto right = tan(fov.angleRight);
+            const auto top = tan(fov.angleUp);
+            const auto bottom = tan(fov.angleDown);
+            const float inv_rl = 1.0f / (right - left);
+            const float inv_tb = 1.0f / (top - bottom);
+
+            this->projections[i] = Matrix4x4f {
+                (2.0f * inv_rl), 0.0f, 0.0f, 0.0f,
+                0.0f, (2.0f * inv_tb), 0.0f, 0.0f,
+                ((right + left) * -inv_rl), ((top + bottom) * -inv_tb), 0.0f, 1.0f,
+                0.0f, 0.0f, nearz, 0.0f
+            };
+        }
+    }
+
+    // exit immediately if we've updated the eye matrices since the last frame sync, so we only do this
+    // operation once per sync
+    if (!this->should_update_eye_matrices) {
         return VRRuntime::Error::SUCCESS;
     }
 
@@ -573,6 +679,7 @@ VRRuntime::Error OpenXR::update_matrices(float nearz, float farz) {
         this->should_recalculate_eye_projections = false;
         this->last_eye_matrix_nearz = nearz;
     }
+
     // don't allow the eye matrices to be derived again until after the next frame sync
     this->should_update_eye_matrices = false;
     return VRRuntime::Error::SUCCESS;
@@ -1763,7 +1870,7 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
                                    this->ever_submitted == true;
 
     XrCompositionLayerProjection dummy_projection_layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
-    std::array<XrCompositionLayerProjectionView, 2> dummy_projection_layer_views{};
+    std::array<XrCompositionLayerProjectionView, 4> dummy_projection_layer_views{};
 
     if (should_push_dummy) {
         const auto& vd_swapchain = this->swapchains[(uint32_t)OpenXR::SwapchainIndex::DUMMY_VIRTUAL_DESKTOP];
@@ -1771,17 +1878,17 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
         for (auto i = 0; i < std::min<size_t>(dummy_projection_layer_views.size(), pipelined_stage_views.size()); ++i) {
             auto& view = dummy_projection_layer_views[i];
             view = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
-            view.pose = pipelined_stage_views[i].pose;
-            view.fov = pipelined_stage_views[i].fov;
+            view.pose = pipelined_stage_views[i % 2].pose;
+            view.fov = pipelined_stage_views[i % 2].fov;
 
             view.subImage.swapchain = vd_swapchain.handle;
-            view.subImage.imageRect.offset = {(vd_swapchain.width / 2) * i, 0};
+            view.subImage.imageRect.offset = {(vd_swapchain.width / 2) * (i % 2), 0};
             view.subImage.imageRect.extent = {(vd_swapchain.width / 2), vd_swapchain.height};
             view.subImage.imageArrayIndex = 0;
         }
 
         dummy_projection_layer.type = XR_TYPE_COMPOSITION_LAYER_PROJECTION;
-        dummy_projection_layer.viewCount = 2;
+        dummy_projection_layer.viewCount = (uint32_t)std::min<size_t>(dummy_projection_layer_views.size(), pipelined_stage_views.size());
         dummy_projection_layer.views = dummy_projection_layer_views.data();
         dummy_projection_layer.space = this->stage_space;
         dummy_projection_layer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
@@ -1793,11 +1900,17 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
         projection_layer_views.resize(pipelined_stage_views.size(), {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW});
         depth_layers.resize(projection_layer_views.size(), {XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR});
 
+        const auto quad_rendering = this->is_rendering_quad_views();
+
         for (auto i = 0; i < projection_layer_views.size(); ++i) {            
             Swapchain* swapchain = nullptr;
+            const auto eye = i % 2;
+
+            // A quad views session must always submit 4 views, so when rendering stereo the focus views duplicate the eyes.
+            const auto& submit_view = quad_rendering ? pipelined_stage_views[i] : pipelined_stage_views[eye];
 
             if (is_afr) {
-                if (i == 0) {
+                if (eye == 0) {
                     swapchain = &this->swapchains[(uint32_t)OpenXR::SwapchainIndex::AFR_LEFT_EYE];
                 } else {
                     swapchain = &this->swapchains[(uint32_t)OpenXR::SwapchainIndex::AFR_RIGHT_EYE];
@@ -1807,23 +1920,35 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
             }
 
             projection_layer_views[i].type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
-            projection_layer_views[i].pose = pipelined_stage_views[i].pose;
-            projection_layer_views[i].fov = pipelined_stage_views[i].fov;
+            projection_layer_views[i].pose = submit_view.pose;
+            projection_layer_views[i].fov = submit_view.fov;
             projection_layer_views[i].subImage.swapchain = swapchain->handle;
 
             int32_t offset_x = 0, offset_y = 0, extent_x = 0, extent_y = 0;
-            // if we're working with a double-wide texture, use half the view bounds adjustment (as they apply to a single eye)
-            int texture_area_width = is_afr ? swapchain->width : swapchain->width / 2;
-            if (is_afr || i == 0) {
-                offset_x = view_bounds[i][0] * texture_area_width;
-                extent_x = view_bounds[i][1] * texture_area_width - offset_x;
+
+            if (quad_rendering) {
+                static constexpr float full_bounds[4]{0.0f, 1.0f, 0.0f, 1.0f};
+                const auto& bounds = i < 2 ? view_bounds[i] : full_bounds;
+                const auto rect = get_view_rect(i);
+
+                offset_x = rect.offset.x + (int32_t)(bounds[0] * rect.extent.width);
+                extent_x = (int32_t)((bounds[1] - bounds[0]) * rect.extent.width);
+                offset_y = rect.offset.y + (int32_t)(bounds[2] * rect.extent.height);
+                extent_y = (int32_t)((bounds[3] - bounds[2]) * rect.extent.height);
             } else {
-                // right eye double-wide
-                offset_x = texture_area_width + view_bounds[i][0] * texture_area_width;
-                extent_x = view_bounds[i][1] * texture_area_width - (offset_x - texture_area_width);
+                // if we're working with a double-wide texture, use half the view bounds adjustment (as they apply to a single eye)
+                int texture_area_width = is_afr ? swapchain->width : swapchain->width / 2;
+                if (is_afr || eye == 0) {
+                    offset_x = view_bounds[eye][0] * texture_area_width;
+                    extent_x = view_bounds[eye][1] * texture_area_width - offset_x;
+                } else {
+                    // right eye double-wide
+                    offset_x = texture_area_width + view_bounds[eye][0] * texture_area_width;
+                    extent_x = view_bounds[eye][1] * texture_area_width - (offset_x - texture_area_width);
+                }
+                offset_y = view_bounds[eye][2] * swapchain->height;
+                extent_y = view_bounds[eye][3] * swapchain->height - offset_y;
             }
-            offset_y = view_bounds[i][2] * swapchain->height;
-            extent_y = view_bounds[i][3] * swapchain->height - offset_y;
             
             // SPDLOG_INFO("image calc for eye {} {}, {}, {}, {}", i, offset_x, extent_x, offset_y, extent_y);
             projection_layer_views[i].subImage.imageRect.offset = {offset_x, offset_y};
@@ -1833,7 +1958,7 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
                 Swapchain* depth_swapchain = nullptr;
 
                 if (is_afr) {
-                    if (i == 0) {
+                    if (eye == 0) {
                         depth_swapchain = &this->swapchains[(uint32_t)OpenXR::SwapchainIndex::AFR_DEPTH_LEFT_EYE];
                     } else {
                         depth_swapchain = &this->swapchains[(uint32_t)OpenXR::SwapchainIndex::AFR_DEPTH_RIGHT_EYE];

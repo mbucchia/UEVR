@@ -87,6 +87,10 @@ struct OpenXR final : public VRRuntime {
     uint32_t get_width() const override;
     uint32_t get_height() const override;
 
+    bool is_rendering_quad_views() const;
+    XrExtent2Di get_view_extent(uint32_t view) const;
+    XrRect2Di get_view_rect(uint32_t view) const;
+
     VRRuntime::Error consume_events(std::function<void(void*)> callback) override;
 
     VRRuntime::Error update_matrices(float nearz, float farz) override;
@@ -171,6 +175,8 @@ public:
 public: 
     // OpenXR specific fields
     double prediction_scale{0.0};
+    bool quad_views{false};
+    bool foveated_rendering{false};
     bool session_ready{false};
     bool frame_began{false};
     bool profile_calls{false};
@@ -204,6 +210,7 @@ public:
     std::unordered_set<std::string> enabled_extensions{};
 
     std::vector<XrViewConfigurationView> view_configs{};
+    std::vector<XrViewConfigurationView> stereo_view_configs{};
     std::unordered_map<uint32_t, Swapchain> swapchains{}; // SwapchainIndex -> Swapchain
     std::vector<XrView> views{};
     std::vector<XrView> stage_views{};
