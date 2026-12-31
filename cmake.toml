@@ -302,7 +302,8 @@ add_custom_target(quad-views-foveated
     COMMAND ${QVFR_MSBUILD} -t:openxr-api-layer
     COMMAND ${CMAKE_COMMAND} -E make_directory "${QVFR_OUTPUT_DIR}"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${QVFR_LAYER}.dll" "${QVFR_LAYER}.json" "${QVFR_LAYER}.pdb"
-        "${QVFR_DIR}/LICENSE" "${QVFR_DIR}/THIRD_PARTY" "${QVFR_OUTPUT_DIR}"
+        "${QVFR_DIR}/LICENSE" "${QVFR_DIR}/THIRD_PARTY"
+        "${CMAKE_SOURCE_DIR}/dependencies/quad-views-foveated/settings-quadviews.cfg" "${QVFR_OUTPUT_DIR}"
     COMMENT "Building the Quad-Views-Foveated API layer..."
     VERBATIM)
 add_dependencies(uevr quad-views-foveated)

@@ -1,5 +1,6 @@
 #define NOMINMAX
 
+#include <filesystem>
 #include <fstream>
 
 #include <windows.h>
@@ -240,6 +241,34 @@ std::optional<std::string> VR::initialize_openvr_input() {
     return std::nullopt;
 }
 
+namespace {
+constexpr auto QUAD_VIEWS_LAYER_NAME = "XR_APILAYER_MBUCCHIA_quad_views_foveated";
+
+bool setup_bundled_quad_views_layer() {
+    const auto module_directory = utility::get_module_directoryw(g_framework->get_framework_module());
+    if (!module_directory) {
+        return false;
+    }
+
+    SetEnvironmentVariableW(L"XR_API_LAYER_PATH", (std::filesystem::path{*module_directory} / L"quad-views-foveated").c_str());
+
+    // Bypass the API layer when installed system-wide (implicit). Make sure we use our bundled one.
+    SetEnvironmentVariableW(L"DISABLE_XR_APILAYER_MBUCCHIA_quad_views_foveated", L"1");
+
+    uint32_t extension_count{};
+    const auto result = xrEnumerateInstanceExtensionProperties(QUAD_VIEWS_LAYER_NAME, 0, &extension_count, nullptr);
+
+    // The loader ignores XR_API_LAYER_PATH when the game runs as administrator. Fall back to the installed layer.
+    if (result != XR_SUCCESS) {
+        spdlog::warn("[VR] The OpenXR loader cannot find the bundled Quad-Views-Foveated layer ({})", (int32_t)result);
+        SetEnvironmentVariableW(L"DISABLE_XR_APILAYER_MBUCCHIA_quad_views_foveated", nullptr);
+        return false;
+    }
+
+    return true;
+}
+}
+
 std::optional<std::string> VR::initialize_openxr() {
     ZoneScopedN(__FUNCTION__);
 
@@ -283,6 +312,9 @@ std::optional<std::string> VR::initialize_openxr() {
             extensions.push_back(XR_KHR_D3D11_ENABLE_EXTENSION_NAME);
         }
 
+        // This call sets up some environment variables that must be set before any other calls to the loader.
+        const auto use_quad_views_layer = is_quad_views_requested() && setup_bundled_quad_views_layer();
+
         // Enumerate available extensions and enable depth extension if available
         uint32_t extension_count{};
         result = xrEnumerateInstanceExtensionProperties(nullptr, 0, &extension_count, nullptr);
@@ -303,7 +335,14 @@ std::optional<std::string> VR::initialize_openxr() {
                     // To be seen if we need more!
                 };
 
-                if (is_quad_views_requested()) {
+                if (use_quad_views_layer) {
+                    // The loader does not list the extensions of an explicit layer.
+                    for (const auto name : {XR_VARJO_QUAD_VIEWS_EXTENSION_NAME, XR_VARJO_FOVEATED_RENDERING_EXTENSION_NAME}) {
+                        spdlog::info("[VR] Enabling {} extension", name);
+                        m_openxr->enabled_extensions.insert(name);
+                        extensions.push_back(name);
+                    }
+                } else if (is_quad_views_requested()) {
                     wanted_extensions.insert(XR_VARJO_QUAD_VIEWS_EXTENSION_NAME);
                     wanted_extensions.insert(XR_VARJO_FOVEATED_RENDERING_EXTENSION_NAME);
                 }
@@ -324,6 +363,12 @@ std::optional<std::string> VR::initialize_openxr() {
         instance_create_info.next = nullptr;
         instance_create_info.enabledExtensionCount = (uint32_t)extensions.size();
         instance_create_info.enabledExtensionNames = extensions.data();
+
+        if (use_quad_views_layer) {
+            spdlog::info("[VR] Using the bundled Quad-Views-Foveated layer");
+            instance_create_info.enabledApiLayerCount = 1;
+            instance_create_info.enabledApiLayerNames = &QUAD_VIEWS_LAYER_NAME;
+        }
 
         std::string application_name{"UEVR"};
 
