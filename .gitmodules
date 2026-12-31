@@ -10,3 +10,6 @@
 [submodule "dependencies/submodules/UESDK"]
 	path = dependencies/submodules/UESDK
 	url = git@github.com:praydog/UESDK.git
+[submodule "dependencies/submodules/Quad-Views-Foveated"]
+	path = dependencies/submodules/Quad-Views-Foveated
+	url = https://github.com/mbucchia/Quad-Views-Foveated.git

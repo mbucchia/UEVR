@@ -291,4 +291,20 @@ add_custom_command(
     TARGET uevr POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:openvr> $<TARGET_FILE_DIR:uevr>)
 
+# Build the embedded flavor of the Quad-Views-Foveated OpenXR API layer, and copy it next to UEVR
+set(QVFR_DIR "${CMAKE_SOURCE_DIR}/dependencies/submodules/Quad-Views-Foveated")
+set(QVFR_LAYER "${QVFR_DIR}/bin/x64/ReleaseEmbed/XR_APILAYER_MBUCCHIA_quad_views_foveated")
+set(QVFR_OUTPUT_DIR "${CMAKE_BINARY_DIR}/bin/uevr/quad-views-foveated")
+set(QVFR_MSBUILD ${CMAKE_VS_MSBUILD_COMMAND} "${QVFR_DIR}/XR_APILAYER_MBUCCHIA_quad_views_foveated.sln" -nologo -m -v:minimal
+    -p:Configuration=ReleaseEmbed -p:Platform=x64 -p:PlatformToolset=${CMAKE_VS_PLATFORM_TOOLSET})
+add_custom_target(quad-views-foveated
+    COMMAND ${QVFR_MSBUILD} -t:Restore -p:RestorePackagesConfig=true
+    COMMAND ${QVFR_MSBUILD} -t:openxr-api-layer
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${QVFR_OUTPUT_DIR}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${QVFR_LAYER}.dll" "${QVFR_LAYER}.json" "${QVFR_LAYER}.pdb"
+        "${QVFR_DIR}/LICENSE" "${QVFR_DIR}/THIRD_PARTY" "${QVFR_OUTPUT_DIR}"
+    COMMENT "Building the Quad-Views-Foveated API layer..."
+    VERBATIM)
+add_dependencies(uevr quad-views-foveated)
+
 """
