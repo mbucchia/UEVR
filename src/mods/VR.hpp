@@ -20,6 +20,8 @@
 
 #include "Mod.hpp"
 
+#include "../../dependencies/submodules/Quad-Views-Foveated/openxr-api-layer/quad_views_client.h"
+
 #undef max
 #include <tracy/Tracy.hpp>
 
@@ -681,6 +683,10 @@ private:
     std::optional<std::string> initialize_openxr_input();
     std::optional<std::string> initialize_openxr_swapchains();
 
+    quad_views_foveated::Settings get_quad_views_settings() const;
+    void apply_quad_views_settings();
+    void draw_quad_views_settings();
+
     bool detect_controllers();
     bool is_any_action_down();
 
@@ -751,6 +757,7 @@ private:
     std::shared_ptr<VRRuntime> m_runtime{std::make_shared<VRRuntime>()}; // will point to the real runtime if it exists
     std::shared_ptr<runtimes::OpenVR> m_openvr{std::make_shared<runtimes::OpenVR>()};
     std::shared_ptr<runtimes::OpenXR> m_openxr{std::make_shared<runtimes::OpenXR>()};
+    quad_views_foveated::Client m_quad_views_client{};
 
     mutable TracyLockable(std::recursive_mutex, m_openvr_mtx);
     mutable TracyLockable(std::recursive_mutex, m_reinitialize_mtx);
@@ -976,6 +983,16 @@ private:
     const ModToggle::Ptr m_native_stereo_fix{ ModToggle::create(generate_name("NativeStereoFix"), false) };
     const ModToggle::Ptr m_native_stereo_fix_same_pass{ ModToggle::create(generate_name("NativeStereoFixSamePass"), true) };
     const ModToggle::Ptr m_quad_views{ ModToggle::create(generate_name("QuadViews"), false) };
+    const ModSlider::Ptr m_quad_views_peripheral_multiplier{ ModSlider::create(generate_name("QuadViewsPeripheralMultiplier"), 0.1f, 2.0f, 0.4f) };
+    const ModSlider::Ptr m_quad_views_focus_multiplier{ ModSlider::create(generate_name("QuadViewsFocusMultiplier"), 0.1f, 2.0f, 1.1f) };
+    const ModSlider::Ptr m_quad_views_horizontal_fixed_section{ ModSlider::create(generate_name("QuadViewsHorizontalFixedSection"), 0.1f, 0.9f, 0.5f) };
+    const ModSlider::Ptr m_quad_views_vertical_fixed_section{ ModSlider::create(generate_name("QuadViewsVerticalFixedSection"), 0.1f, 0.9f, 0.45f) };
+    const ModSlider::Ptr m_quad_views_horizontal_focus_section{ ModSlider::create(generate_name("QuadViewsHorizontalFocusSection"), 0.1f, 0.9f, 0.33f) };
+    const ModSlider::Ptr m_quad_views_vertical_focus_section{ ModSlider::create(generate_name("QuadViewsVerticalFocusSection"), 0.1f, 0.9f, 0.31f) };
+    const ModSlider::Ptr m_quad_views_vertical_fixed_offset{ ModSlider::create(generate_name("QuadViewsVerticalFixedOffset"), -0.5f, 0.5f, 0.0f) };
+    const ModSlider::Ptr m_quad_views_vertical_focus_offset{ ModSlider::create(generate_name("QuadViewsVerticalFocusOffset"), -0.5f, 0.5f, -0.04f) };
+    const ModSlider::Ptr m_quad_views_sharpening{ ModSlider::create(generate_name("QuadViewsSharpening"), 0.0f, 1.0f, 0.2f) };
+    bool m_quad_views_show_focus{false};
 
     const ModSlider::Ptr m_custom_z_near{ ModSlider::create(generate_name("CustomZNear"), 0.001f, 100.0f, 0.01f, true) };
     const ModToggle::Ptr m_custom_z_near_enabled{ ModToggle::create(generate_name("EnableCustomZNear"), false, true) };
@@ -1095,6 +1112,15 @@ public:
             *m_native_stereo_fix,
             *m_native_stereo_fix_same_pass,
             *m_quad_views,
+            *m_quad_views_peripheral_multiplier,
+            *m_quad_views_focus_multiplier,
+            *m_quad_views_horizontal_fixed_section,
+            *m_quad_views_vertical_fixed_section,
+            *m_quad_views_horizontal_focus_section,
+            *m_quad_views_vertical_focus_section,
+            *m_quad_views_vertical_fixed_offset,
+            *m_quad_views_vertical_focus_offset,
+            *m_quad_views_sharpening,
             *m_splitscreen_compatibility_mode,
             *m_splitscreen_view_index,
             *m_compatibility_skip_pip,

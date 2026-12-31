@@ -269,6 +269,75 @@ bool setup_bundled_quad_views_layer() {
 }
 }
 
+quad_views_foveated::Settings VR::get_quad_views_settings() const {
+    return {
+        .peripheralMultiplier = m_quad_views_peripheral_multiplier->value(),
+        .focusMultiplier = m_quad_views_focus_multiplier->value(),
+        .horizontalFixedSection = m_quad_views_horizontal_fixed_section->value(),
+        .verticalFixedSection = m_quad_views_vertical_fixed_section->value(),
+        .horizontalFocusSection = m_quad_views_horizontal_focus_section->value(),
+        .verticalFocusSection = m_quad_views_vertical_focus_section->value(),
+        .verticalFixedOffset = m_quad_views_vertical_fixed_offset->value(),
+        .verticalFocusOffset = m_quad_views_vertical_focus_offset->value(),
+        .sharpenFocusView = m_quad_views_sharpening->value(),
+        .debugFocusView = m_quad_views_show_focus,
+    };
+}
+
+void VR::apply_quad_views_settings() {
+    const auto settings = get_quad_views_settings();
+    quad_views_foveated::Settings current{};
+
+    if (m_quad_views_client.setSettings(settings) || !m_quad_views_client.getSettings(current)) {
+        return;
+    }
+
+    // The resolution can no longer change, so only apply the other settings.
+    current.verticalFixedOffset = settings.verticalFixedOffset;
+    current.verticalFocusOffset = settings.verticalFocusOffset;
+    current.sharpenFocusView = settings.sharpenFocusView;
+    current.debugFocusView = settings.debugFocusView;
+    m_quad_views_client.setSettings(current);
+}
+
+void VR::draw_quad_views_settings() {
+    if (!m_quad_views_client.connect()) {
+        ImGui::TextWrapped("The settings are only available with the Quad-Views-Foveated layer bundled with UEVR.");
+        return;
+    }
+
+    ImGui::Text("Restart the game to apply these settings:");
+    m_quad_views_peripheral_multiplier->draw("Peripheral Scale");
+    m_quad_views_focus_multiplier->draw("Focus Scale");
+
+    if (m_openxr->foveated_rendering) {
+        m_quad_views_horizontal_focus_section->draw("Focus Width");
+        m_quad_views_vertical_focus_section->draw("Focus Height");
+    } else {
+        m_quad_views_horizontal_fixed_section->draw("Focus Width");
+        m_quad_views_vertical_fixed_section->draw("Focus Height");
+    }
+
+    quad_views_foveated::Details details{};
+
+    if (m_quad_views_client.getDetails(get_quad_views_settings(), details)) {
+        ImGui::Text("Focus region: %.0f x %.0f degrees, pixels saved: %.0f%%", details.horizontalFocusFov, details.verticalFocusFov, 100.0f * details.savedPixels);
+    }
+
+    ImGui::Text("These settings apply immediately:");
+
+    if (m_openxr->foveated_rendering) {
+        m_quad_views_vertical_focus_offset->draw("Vertical Offset");
+    } else {
+        m_quad_views_vertical_fixed_offset->draw("Vertical Offset");
+    }
+
+    m_quad_views_sharpening->draw("Sharpening");
+    ImGui::Checkbox("Show Focus Region", &m_quad_views_show_focus);
+
+    apply_quad_views_settings();
+}
+
 std::optional<std::string> VR::initialize_openxr() {
     ZoneScopedN(__FUNCTION__);
 
@@ -433,6 +502,9 @@ std::optional<std::string> VR::initialize_openxr() {
     } else {
         spdlog::info("[VR] Found existing openxr system");
     }
+
+    // The resolution cannot change after querying the views.
+    apply_quad_views_settings();
 
     // Step 3: Create a session
     spdlog::info("[VR] Initializing graphics info");
@@ -1829,6 +1901,8 @@ void VR::on_config_load(const utility::Config& cfg, bool set_defaults) {
         option.config_load(cfg, set_defaults);
     }
 
+    apply_quad_views_settings();
+
     if (get_runtime() != nullptr && get_runtime()->loaded) {
         get_runtime()->on_config_load(cfg, set_defaults);
 
@@ -2514,9 +2588,14 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
         ImGui::SetNextItemOpen(true, ImGuiCond_::ImGuiCond_Once);
         if (ImGui::TreeNode("Quad Views (Foveated Rendering)")) {
             m_quad_views->draw("Enabled");
-            ImGui::TextWrapped("Requires an OpenXR runtime or API layer with XR_VARJO_quad_views (such as Quad-Views-Foveated). Not compatible with Native Stereo Fix. Restart the game after changing.");
+            ImGui::TextWrapped("Requires OpenXR. Not compatible with Native Stereo Fix. Restart the game after changing.");
             ImGui::Text("Session: %s, rendering: %s, foveated: %s", is_quad_views_session() ? "quad views" : "stereo",
                         is_using_quad_views() ? "4 views" : "2 views", m_openxr->foveated_rendering ? "yes" : "no");
+
+            if (is_quad_views_session()) {
+                draw_quad_views_settings();
+            }
+
             ImGui::TreePop();
         }
 
